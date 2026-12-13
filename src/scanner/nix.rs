@@ -12,9 +12,21 @@ fn is_nix_store_path(path: &Path) -> bool {
 
 /// Resolves a path (handling symlinks recursively) and checks if it points to a path under `/nix/store/`.
 /// Returns a tuple of (is_nix, canonicalized_path).
+///
+/// Only symlinks are canonicalized. The scanner's root is canonicalized
+/// before traversal and symlinked directories are never descended into, so a
+/// non-symlink entry can only be under the store if its (already resolved)
+/// path literally is — canonicalizing every regular file would just repeat
+/// parent resolution for no benefit. The returned target is therefore only
+/// `Some` for symlinks (or literal store paths), which is all the scanner
+/// reports.
 pub fn resolve_and_check_nix(path: &Path) -> (bool, Option<PathBuf>) {
-    // First, check if the path itself is literally a symlink
     let is_symlink = path.is_symlink();
+
+    if !is_symlink {
+        let is_nix = is_nix_store_path(path);
+        return (is_nix, is_nix.then(|| path.to_path_buf()));
+    }
 
     match fs::canonicalize(path) {
         Ok(canonical) => {
@@ -54,9 +66,24 @@ mod tests {
         let file_path = dir.path().join("test_file");
         File::create(&file_path)?;
 
+        // Non-symlinks are not canonicalized; no target is reported.
         let (is_nix, canonical) = resolve_and_check_nix(&file_path);
         assert!(!is_nix);
-        assert!(canonical.is_some());
+        assert!(canonical.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_and_check_nix_fake_store_file() -> std::io::Result<()> {
+        let dir = tempdir()?;
+        let fake_store = dir.path().join("nix/store");
+        std::fs::create_dir_all(&fake_store)?;
+        let file_path = fake_store.join("somefile");
+        File::create(&file_path)?;
+
+        let (is_nix, canonical) = resolve_and_check_nix(&file_path);
+        assert!(!is_nix);
+        assert!(canonical.is_none());
         Ok(())
     }
 

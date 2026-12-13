@@ -1,8 +1,12 @@
-pub mod mcp;
-pub mod output;
-pub mod scanner;
+use std::process::ExitCode;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    mcp::server::run_server().await
+async fn main() -> ExitCode {
+    match nix_migrate::cli::run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("nix-migrate: {error}");
+            ExitCode::from(error.exit_code())
+        }
+    }
 }

@@ -6,7 +6,7 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-fn backup_relative_path(item: &ScannedItem) -> Option<String> {
+pub(crate) fn backup_relative_path(item: &ScannedItem) -> Option<String> {
     if item.relative_path.contains('\0') {
         return None;
     }
@@ -38,6 +38,37 @@ fn backup_relative_path(item: &ScannedItem) -> Option<String> {
     }
 }
 
+/// Directory name under the backup destination for a classification,
+/// matching the layout the generated script creates. `None` for
+/// classifications that are never backed up.
+pub(crate) fn category_directory(classification: Classification) -> Option<&'static str> {
+    match classification {
+        Classification::Secrets => Some("secrets"),
+        Classification::Config => Some("config"),
+        Classification::Data => Some("data"),
+        Classification::Unknown => Some("unknown"),
+        Classification::Managed | Classification::Cache => None,
+    }
+}
+
+fn push_skipped_warnings(script: &mut String, skipped: &[&ScannedItem]) {
+    if skipped.is_empty() {
+        return;
+    }
+    script.push_str(
+        "printf '%s\\n' 'Unsupported or non-UTF-8 filesystem entries were skipped.' >&2\n",
+    );
+    for item in skipped {
+        script.push_str(&format!(
+            "printf '%s\\n' {} >&2\n",
+            shell_quote(&format!(
+                "Skipped unsupported or non-UTF-8 entry: {}",
+                item.path
+            ))
+        ));
+    }
+}
+
 fn valid_source_path(path: &str) -> bool {
     let source = Path::new(path);
     source.is_absolute()
@@ -58,11 +89,15 @@ pub fn generate_backup_script(items: &[ScannedItem]) -> String {
                 && (item.is_dir || item.is_file || item.is_symlink)
         })
         .collect();
-    let skipped_unsupported_entries = items.iter().any(|item| {
-        item.classification != Classification::Managed
-            && item.classification != Classification::Cache
-            && (!item.path_is_utf8 || (!item.is_dir && !item.is_file && !item.is_symlink))
-    });
+    let skipped_items: Vec<&ScannedItem> = items
+        .iter()
+        .filter(|item| {
+            item.classification != Classification::Managed
+                && item.classification != Classification::Cache
+                && (!item.path_is_utf8 || !item.has_supported_type())
+        })
+        .collect();
+    let skipped_unsupported_entries = !skipped_items.is_empty();
 
     let has_invalid_path = backup_items
         .iter()
@@ -88,9 +123,7 @@ pub fn generate_backup_script(items: &[ScannedItem]) -> String {
             "printf '%s\\n' 'No backupable unmanaged configurations, data, or secrets found.'\n",
         );
         if skipped_unsupported_entries {
-            script.push_str(
-                "printf '%s\\n' 'Unsupported or non-UTF-8 filesystem entries were skipped.' >&2\n",
-            );
+            push_skipped_warnings(&mut script, &skipped_items);
         }
         return script;
     }
@@ -102,14 +135,23 @@ pub fn generate_backup_script(items: &[ScannedItem]) -> String {
         "if [ -e \"$DEST_DIR\" ] || [ -L \"$DEST_DIR\" ]; then\n  printf 'Refusing to overwrite existing destination: %s\\n' \"$DEST_DIR\" >&2\n  exit 1\nfi\n",
     );
     script.push_str(
-        "if ! mkdir -p \"$DEST_DIR\"; then\n  printf 'Could not create destination: %s\\n' \"$DEST_DIR\" >&2\n  exit 1\nfi\n",
-    );
-    script.push_str("printf '==> Starting private backup in: %s\\n' \"$DEST_DIR\"\n\n");
-    script.push_str(
-        "backup_directory() {\n  local category=\"$1\" source=\"$2\" relative=\"$3\"\n  if [ ! -d \"$source\" ] || [ -L \"$source\" ]; then\n    printf 'Refusing to create backup directory for an unexpected source: %s\\n' \"$source\" >&2\n    return 1\n  fi\n  mkdir -p \"$DEST_DIR/$category/$relative\"\n}\n\n",
+        "dest_parent=\"${DEST_DIR%/*}\"\nif [ -z \"$dest_parent\" ]; then dest_parent=\"/\"; fi\n",
     );
     script.push_str(
-        "backup_item() {\n  local category=\"$1\" source=\"$2\" relative=\"$3\"\n  local destination=\"$DEST_DIR/$category/$relative\"\n  local parent=\"${destination%/*}\"\n  mkdir -p \"$parent\"\n  if [ -e \"$destination\" ] || [ -L \"$destination\" ]; then\n    printf 'Refusing to overwrite backup item: %s\\n' \"$relative\" >&2\n    return 1\n  fi\n  if [ ! -f \"$source\" ] && [ ! -L \"$source\" ]; then\n    printf 'Refusing to copy a non-regular filesystem entry: %s\\n' \"$source\" >&2\n    return 1\n  fi\n  cp -P -R \"$source\" \"$destination\"\n}\n\n",
+        "if ! mkdir -p \"$dest_parent\"; then\n  printf 'Could not create destination parent: %s\\n' \"$dest_parent\" >&2\n  exit 1\nfi\n",
+    );
+    script.push_str(
+        "if ! mkdir \"$DEST_DIR\"; then\n  printf 'Could not create destination: %s\\n' \"$DEST_DIR\" >&2\n  exit 1\nfi\n",
+    );
+    script.push_str("printf '==> Starting private backup in: %s\\n' \"$DEST_DIR\"\n");
+    script.push_str(
+        "printf 'category\\trelative\\tsource\\n' > \"$DEST_DIR/.nix-migrate-manifest.tsv\"\n\n",
+    );
+    script.push_str(
+        "backup_directory() {\n  local category=\"$1\" source=\"$2\" relative=\"$3\"\n  if [ ! -d \"$source\" ] || [ -L \"$source\" ]; then\n    printf 'Refusing to create backup directory for an unexpected source: %s\\n' \"$source\" >&2\n    return 1\n  fi\n  mkdir -p \"$DEST_DIR/$category/$relative\"\n  printf '%s\\t%s\\t%s\\n' \"$category\" \"$relative\" \"$source\" >> \"$DEST_DIR/.nix-migrate-manifest.tsv\"\n}\n\n",
+    );
+    script.push_str(
+        "backup_item() {\n  local category=\"$1\" source=\"$2\" relative=\"$3\"\n  local destination=\"$DEST_DIR/$category/$relative\"\n  local parent=\"${destination%/*}\"\n  mkdir -p \"$parent\"\n  if [ -e \"$destination\" ] || [ -L \"$destination\" ]; then\n    printf 'Refusing to overwrite backup item: %s\\n' \"$relative\" >&2\n    return 1\n  fi\n  if [ ! -f \"$source\" ] && [ ! -L \"$source\" ]; then\n    printf 'Refusing to copy a non-regular filesystem entry: %s\\n' \"$source\" >&2\n    return 1\n  fi\n  if [ -L \"$source\" ]; then\n    cp -P -R -- \"$source\" \"$destination\"\n  else\n    cp -P -- \"$source\" \"$destination\"\n  fi\n  printf '%s\\t%s\\t%s\\n' \"$category\" \"$relative\" \"$source\" >> \"$DEST_DIR/.nix-migrate-manifest.tsv\"\n}\n\n",
     );
 
     let categories = [
@@ -164,9 +206,7 @@ pub fn generate_backup_script(items: &[ScannedItem]) -> String {
     }
 
     if skipped_unsupported_entries {
-        script.push_str(
-            "printf '%s\\n' 'Skipped unsupported or non-UTF-8 filesystem entries.' >&2\n",
-        );
+        push_skipped_warnings(&mut script, &skipped_items);
     }
 
     script.push_str("printf '%s\\n' '==> Backup completed successfully.'\n");
@@ -179,6 +219,7 @@ pub fn generate_backup_script(items: &[ScannedItem]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scanner::traversal::Confidence;
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -195,6 +236,10 @@ mod tests {
             relative_path: relative_path.to_string(),
             target: None,
             classification,
+            confidence: Confidence::Medium,
+            collapsed: false,
+            entry_count: 1,
+            subtree_size: 0,
             is_dir,
             is_file: !is_dir && !is_symlink,
             is_symlink,
@@ -244,6 +289,47 @@ mod tests {
             shell_quote("a'; touch /tmp/pwn #"),
             "'a'\"'\"'; touch /tmp/pwn #'"
         );
+    }
+
+    #[test]
+    fn shell_quote_round_trips_through_bash() -> std::io::Result<()> {
+        // Property-style check over adversarial inputs: the quoted form must
+        // be exactly one shell word evaluating to the original string.
+        let samples = [
+            "",
+            "plain",
+            "with spaces",
+            "'single quotes'",
+            "''",
+            "$(touch /tmp/nix-migrate-quote-pwned)",
+            "`backticks`",
+            "a\nb",
+            "-rf",
+            "--help",
+            "%s %d %%",
+            "tab\tcharacter",
+            "ünïcödé ✓",
+            "'; echo injected; echo '",
+        ];
+        let marker = std::path::Path::new("/tmp/nix-migrate-quote-pwned");
+        let _ = std::fs::remove_file(marker);
+        for sample in samples {
+            let output = Command::new("bash")
+                .arg("-c")
+                .arg(format!("printf '%s' {}", shell_quote(sample)))
+                .output()?;
+            assert!(output.status.success(), "bash failed for {sample:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                sample,
+                "quote round-trip failed for {sample:?}"
+            );
+        }
+        assert!(
+            !marker.exists(),
+            "sample text must not execute as shell code"
+        );
+        Ok(())
     }
 
     #[test]
@@ -308,6 +394,10 @@ mod tests {
 
         let script = generate_backup_script(&[special]);
         assert!(script.contains("Unsupported or non-UTF-8 filesystem entries were skipped."));
+        assert!(
+            script.contains("Skipped unsupported or non-UTF-8 entry: /tmp/example-socket"),
+            "skipped entries should be named in the generated script: {script}"
+        );
         assert!(!script.contains("backup_item"));
     }
 
@@ -432,6 +522,61 @@ mod tests {
         assert_eq!(destination_mode & 0o077, 0);
         assert_eq!(file_mode & 0o077, 0);
 
+        // The manifest records exactly what was copied, in category order.
+        let manifest = fs::read_to_string(destination.join(".nix-migrate-manifest.tsv"))?;
+        assert!(manifest.starts_with("category\trelative\tsource\n"));
+        assert!(manifest.contains(&format!("config\tconfig/{unusual_name}\t")));
+        assert!(manifest.contains("unknown\tconfig/link\t"));
+        assert!(manifest.contains("data\tdata\t"));
+        assert!(
+            !manifest.contains(".cache"),
+            "cache must stay out of the manifest"
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_script_preserves_a_symlink_to_a_directory_as_a_link() -> std::io::Result<()> {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir()?;
+        let real_dir = temp.path().join("real-dir");
+        fs::create_dir_all(&real_dir)?;
+        fs::write(real_dir.join("inside.txt"), b"content")?;
+        let link = temp.path().join("dir-link");
+        symlink(&real_dir, &link)?;
+
+        // A symlink to a directory is scanned with is_dir=true, is_symlink=true.
+        let mut link_item = item(
+            &link.to_string_lossy(),
+            "dir-link",
+            Classification::Unknown,
+            true,
+            true,
+        );
+        link_item.is_file = false;
+        let script = generate_backup_script(&[link_item]);
+        let destination = temp.path().join("backup");
+
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .arg("backup.sh")
+            .arg(&destination)
+            .current_dir(temp.path())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let copied_link = destination.join("unknown/dir-link");
+        assert!(fs::symlink_metadata(&copied_link)?.file_type().is_symlink());
+        assert_eq!(fs::read_link(&copied_link)?, real_dir);
         Ok(())
     }
 

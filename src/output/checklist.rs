@@ -1,7 +1,50 @@
-use crate::scanner::traversal::{Classification, ScannedItem};
+use crate::output::script::{backup_relative_path, category_directory};
+use crate::scanner::traversal::{Classification, Confidence, ScannedItem};
 
 fn is_backupable(item: &ScannedItem) -> bool {
-    item.path_is_utf8 && (item.is_dir || item.is_file || item.is_symlink)
+    item.path_is_utf8 && item.has_supported_type()
+}
+
+/// Location of the item inside the backup destination, using the same
+/// category/relative layout as the generated backup script.
+fn backup_location(item: &ScannedItem) -> String {
+    match (
+        category_directory(item.classification),
+        backup_relative_path(item),
+    ) {
+        (Some(category), Some(relative)) => format!("{category}/{relative}"),
+        _ => item.path.clone(),
+    }
+}
+
+fn push_item_details(markdown: &mut String, item: &ScannedItem) {
+    markdown.push_str(&format!(
+        "  * Backup location: {}\n",
+        inline_code(&backup_location(item))
+    ));
+    if let Some(desc) = &item.description {
+        markdown.push_str(&format!("  * Reason: {}\n", inline_code(desc)));
+    }
+    if item.confidence == Confidence::Low {
+        markdown.push_str("  * Confidence: low — verify this classification manually.\n");
+    }
+    if item.collapsed {
+        markdown.push_str(
+            "  * Collapsed subtree: the backup contains only the directory itself; \
+             its contents are not copied file-by-file.\n",
+        );
+    }
+    if let Some(target) = &item.target {
+        markdown.push_str(&format!("  * Symlink target: {}\n", inline_code(target)));
+    }
+    let entries = item.effective_entry_count();
+    if entries > 1 {
+        markdown.push_str(&format!("  * Entries in collapsed subtree: {entries}\n"));
+    }
+    markdown.push_str(&format!(
+        "  * Size: {} bytes\n",
+        item.effective_subtree_size()
+    ));
 }
 
 fn inline_code(value: &str) -> String {
@@ -41,15 +84,16 @@ pub fn generate_restore_checklist(items: &[ScannedItem]) -> String {
 
     markdown.push_str("## Summary of Backed-Up Items\n\n");
 
-    let total = items.len();
+    let total_entries: usize = items.iter().map(ScannedItem::effective_entry_count).sum();
     let managed = items
         .iter()
         .filter(|i| i.classification == Classification::Managed)
         .count();
-    let cache = items
+    let cache: usize = items
         .iter()
         .filter(|i| i.classification == Classification::Cache)
-        .count();
+        .map(ScannedItem::effective_entry_count)
+        .sum();
     let config = items
         .iter()
         .filter(|i| i.classification == Classification::Config && is_backupable(i))
@@ -75,7 +119,8 @@ pub fn generate_restore_checklist(items: &[ScannedItem]) -> String {
         })
         .count();
 
-    markdown.push_str(&format!("- **Total items scanned**: {}\n", total));
+    markdown.push_str(&format!("- **Total entries scanned**: {total_entries}\n"));
+    markdown.push_str(&format!("- **Scan records**: {}\n", items.len()));
     markdown.push_str(&format!("- **Nix-managed (skipped)**: {}\n", managed));
     markdown.push_str(&format!("- **Cache entries (skipped)**: {}\n", cache));
     markdown.push_str(&format!("- **Secrets to restore**: {}\n", secrets));
@@ -101,9 +146,7 @@ pub fn generate_restore_checklist(items: &[ScannedItem]) -> String {
                 "- [ ] Restore {} to original location\n",
                 inline_code(&item.path)
             ));
-            if let Some(desc) = &item.description {
-                markdown.push_str(&format!("  * Reason: {}\n", inline_code(desc)));
-            }
+            push_item_details(&mut markdown, item);
         }
         markdown.push('\n');
     }
@@ -116,9 +159,7 @@ pub fn generate_restore_checklist(items: &[ScannedItem]) -> String {
             .filter(|i| i.classification == Classification::Config && is_backupable(i))
         {
             markdown.push_str(&format!("- [ ] Restore {}\n", inline_code(&item.path)));
-            if let Some(desc) = &item.description {
-                markdown.push_str(&format!("  * Reason: {}\n", inline_code(desc)));
-            }
+            push_item_details(&mut markdown, item);
         }
         markdown.push('\n');
     }
@@ -131,9 +172,7 @@ pub fn generate_restore_checklist(items: &[ScannedItem]) -> String {
             .filter(|i| i.classification == Classification::Data && is_backupable(i))
         {
             markdown.push_str(&format!("- [ ] Restore {}\n", inline_code(&item.path)));
-            if let Some(desc) = &item.description {
-                markdown.push_str(&format!("  * Reason: {}\n", inline_code(desc)));
-            }
+            push_item_details(&mut markdown, item);
         }
         markdown.push('\n');
     }
@@ -149,6 +188,26 @@ pub fn generate_restore_checklist(items: &[ScannedItem]) -> String {
         {
             markdown.push_str(&format!(
                 "- [ ] Inspect and restore {} if needed\n",
+                inline_code(&item.path)
+            ));
+            push_item_details(&mut markdown, item);
+        }
+        markdown.push('\n');
+    }
+
+    if special > 0 {
+        markdown.push_str("## ⚠️ Skipped Entries Requiring Manual Review\n\n");
+        markdown.push_str(
+            "These entries were not included in the backup script because they are special \
+             filesystem entries or have non-UTF-8 paths. Handle them manually if they matter.\n\n",
+        );
+        for item in items.iter().filter(|i| {
+            i.classification != Classification::Managed
+                && i.classification != Classification::Cache
+                && !is_backupable(i)
+        }) {
+            markdown.push_str(&format!(
+                "- [ ] Manually handle {}\n",
                 inline_code(&item.path)
             ));
             if let Some(desc) = &item.description {
@@ -179,6 +238,10 @@ mod tests {
                 relative_path: ".config/app.toml".to_string(),
                 target: None,
                 classification: Classification::Config,
+                confidence: Confidence::High,
+                collapsed: false,
+                entry_count: 1,
+                subtree_size: 0,
                 is_dir: false,
                 is_file: true,
                 is_symlink: false,
@@ -191,6 +254,10 @@ mod tests {
                 relative_path: ".ssh/id_rsa".to_string(),
                 target: None,
                 classification: Classification::Secrets,
+                confidence: Confidence::High,
+                collapsed: false,
+                entry_count: 1,
+                subtree_size: 0,
                 is_dir: false,
                 is_file: true,
                 is_symlink: false,
@@ -204,6 +271,12 @@ mod tests {
         assert!(checklist.contains("Secrets Restoration Checklist"));
         assert!(checklist.contains(".config/app.toml"));
         assert!(checklist.contains(".ssh/id_rsa"));
+        // Restore mapping: backup destination is shown alongside the
+        // original path, using the script's category layout.
+        assert!(checklist.contains("Backup location:"));
+        assert!(checklist.contains("config/.config/app.toml"));
+        assert!(checklist.contains("secrets/.ssh/id_rsa"));
+        assert!(checklist.contains("Size: 120 bytes"));
     }
 
     #[test]
@@ -214,6 +287,10 @@ mod tests {
             relative_path: "`file\n- [x] forged".to_string(),
             target: None,
             classification: Classification::Unknown,
+            confidence: Confidence::Medium,
+            collapsed: false,
+            entry_count: 1,
+            subtree_size: 0,
             is_dir: false,
             is_file: true,
             is_symlink: false,
@@ -229,13 +306,53 @@ mod tests {
     }
 
     #[test]
-    fn special_files_are_reported_but_not_suggested_for_restore() {
+    fn inline_code_neutralizes_structure_for_adversarial_inputs() {
+        // Property-style check: escaped output must never contain a raw
+        // newline or other control character, so it cannot forge Markdown
+        // structure, whatever the input filename/description contains.
+        let samples = [
+            "plain",
+            "`one backtick`",
+            "``two`` and ```three```",
+            "line\n- [x] forged item",
+            "# forged heading\r\nsecond line",
+            "tab\tand\u{0007}bell",
+            "- [ ] unchecked",
+            "",
+        ];
+        for sample in samples {
+            let escaped = inline_code(sample);
+            assert!(
+                !escaped
+                    .chars()
+                    .any(|c| c == '\n' || c == '\r' || c.is_control()),
+                "escaped output must contain no raw control characters: {escaped:?}"
+            );
+            assert!(
+                escaped.starts_with('`'),
+                "escaped output must be an inline code span: {escaped:?}"
+            );
+        }
+        // The fence must stay longer than any backtick run in the input.
+        let escaped = inline_code("a ```` b");
+        assert!(
+            escaped.starts_with("````` "),
+            "fence too short: {escaped:?}"
+        );
+    }
+
+    #[test]
+    fn special_files_are_named_for_manual_handling_but_not_for_restore() {
         let special = ScannedItem {
             path: "/tmp/example-socket".to_string(),
             path_is_utf8: true,
             relative_path: "example-socket".to_string(),
             target: None,
             classification: Classification::Unknown,
+            confidence: Confidence::Medium,
+            collapsed: false,
+            entry_count: 1,
+            subtree_size: 0,
             is_dir: false,
             is_file: false,
             is_symlink: false,
@@ -245,6 +362,11 @@ mod tests {
         let checklist = generate_restore_checklist(&[special]);
 
         assert!(checklist.contains("Special filesystem entries (not backed up)**: 1"));
-        assert!(!checklist.contains("example-socket"));
+        assert!(checklist.contains("Skipped Entries Requiring Manual Review"));
+        assert!(checklist.contains("example-socket"));
+        assert!(
+            !checklist.contains("Restore `/tmp/example-socket`"),
+            "skipped entries must not be presented as restorable backup items: {checklist}"
+        );
     }
 }

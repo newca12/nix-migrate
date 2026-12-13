@@ -16,16 +16,13 @@
         overlays = [ (import rust-overlay) ];
         pkgs = import nixpkgs { inherit system overlays; };
 
-        # Parse Cargo.toml dynamically
+        # Parse Cargo.toml dynamically for package metadata. The toolchain
+        # is always the latest stable Rust; the package's rust-version is
+        # only the minimum supported version for `cargo install` users and
+        # deliberately does not pin the development/build toolchain.
         cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
-        rustVersion = cargoToml.package.rust-version or "latest";
 
-        baseRustToolchain = (
-          if rustVersion == "latest" then
-            pkgs.rust-bin.stable.latest.default
-          else
-            pkgs.rust-bin.stable.${rustVersion}.default
-        );
+        baseRustToolchain = pkgs.rust-bin.stable.latest.default;
 
         devRustToolchain = baseRustToolchain.override {
           extensions = [ "rust-src" "rust-analyzer" "clippy" "rustfmt" ];
@@ -47,7 +44,7 @@
           };
 
           meta = with pkgs.lib; {
-            description = "High-performance Nix migration MCP server and scanner";
+            description = "Nix-aware home-directory scanner and MCP backup assistant";
             homepage = "https://github.com/newca12/nix-migrate";
             mainProgram = "nix-migrate";
             license = licenses.mit;
